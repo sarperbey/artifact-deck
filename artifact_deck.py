@@ -388,6 +388,9 @@ class MainWindow(Adw.ApplicationWindow):
                          title="Artifact Deck")
         self.lib = Library()
         self.runner = None
+        self.settings = Settings()
+        self.rows = []
+        self.setup_theme()
 
         css = Gtk.CssProvider()
         if hasattr(css, "load_from_string"):
@@ -416,8 +419,11 @@ class MainWindow(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
         header.set_title_widget(Adw.WindowTitle(title="Library", subtitle="Artifact Deck"))
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menu")
+        menu_btn.set_menu_model(self.build_theme_menu())
         header.pack_start(add_btn)
         header.pack_start(paste_btn)
+        header.pack_end(menu_btn)
         header.pack_end(self.search_btn)
         header.pack_end(self.fav_btn)
 
@@ -489,8 +495,11 @@ class MainWindow(Adw.ApplicationWindow):
             nxt = child.get_next_sibling()
             self.list.remove(child)
             child = nxt
+        self.rows = []
         for a in self.lib.items:
-            self.list.append(self.make_row(a))
+            row = self.make_row(a)
+            self.rows.append(row)
+            self.list.append(row)
         self.stack.set_visible_child_name("list" if self.lib.items else "empty")
 
     def make_row(self, a):
@@ -498,6 +507,10 @@ class MainWindow(Adw.ApplicationWindow):
         row.art = a
         box = Gtk.Box(spacing=8, margin_top=6, margin_bottom=6,
                       margin_start=8, margin_end=8)
+        handle = Gtk.Image(icon_name="list-drag-handle-symbolic",
+                           tooltip_text="Drag to reorder")
+        handle.add_css_class("side-handle")
+        handle.set_cursor_from_name("grab")
         dot = Gtk.Label(label="●")
         dot.add_css_class("src-" + a["source"])
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
@@ -517,10 +530,99 @@ class MainWindow(Adw.ApplicationWindow):
                            tooltip_text="Delete")
         trash.add_css_class("flat")
         trash.connect("clicked", self.on_delete, a)
-        for w in (dot, texts, star, trash):
+        for w in (handle, dot, texts, star, trash):
             box.append(w)
         row.set_child(box)
+
+        src = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        src.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(
+            GObject.Value(GObject.TYPE_STRING, a["id"])))
+        src.connect("drag-begin", lambda s, _d: s.set_icon(Gtk.WidgetPaintable.new(row), 12, 20))
+        handle.add_controller(src)
+
+        tgt = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        tgt.connect("motion", self.on_side_motion, row)
+        tgt.connect("leave", lambda *_: self.clear_drop_marks())
+        tgt.connect("drop", self.on_side_drop, row)
+        row.add_controller(tgt)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_side_key, a)
+        row.add_controller(keys)
         return row
+
+    # -- appearance --
+
+    def setup_theme(self):
+        scheme = self.settings.get("theme", "system")
+        if scheme not in SCHEMES:
+            scheme = "system"
+        action = Gio.SimpleAction.new_stateful(
+            "theme", GLib.VariantType.new("s"), GLib.Variant.new_string(scheme))
+        action.connect("change-state", self.on_theme)
+        self.add_action(action)
+        Adw.StyleManager.get_default().set_color_scheme(SCHEMES[scheme])
+
+    def on_theme(self, action, value):
+        scheme = value.get_string()
+        if scheme not in SCHEMES:
+            return
+        action.set_state(value)
+        Adw.StyleManager.get_default().set_color_scheme(SCHEMES[scheme])
+        self.settings.set("theme", scheme)
+
+    def build_theme_menu(self):
+        section = Gio.Menu()
+        section.append("Follow system", "win.theme::system")
+        section.append("Light", "win.theme::light")
+        section.append("Dark", "win.theme::dark")
+        menu = Gio.Menu()
+        menu.append_section("Appearance", section)
+        return menu
+
+    # -- reorder --
+
+    def clear_drop_marks(self):
+        for r in self.rows:
+            r.remove_css_class("drop-before")
+            r.remove_css_class("drop-after")
+
+    def on_side_motion(self, _tgt, _x, y, row):
+        self.clear_drop_marks()
+        row.add_css_class("drop-after" if y > row.get_height() / 2 else "drop-before")
+        return Gdk.DragAction.MOVE
+
+    def on_side_drop(self, _tgt, value, _x, y, row):
+        self.clear_drop_marks()
+        src = next((a for a in self.lib.items if a["id"] == value), None)
+        if src is None or src is row.art:
+            return False
+        dst = self.lib.items.index(row.art) + (1 if y > row.get_height() / 2 else 0)
+        if self.lib.items.index(src) < dst:
+            dst -= 1
+        self.lib.move(src, dst)
+        GLib.idle_add(self.after_move, src)
+        return True
+
+    def after_move(self, a):
+        self.refresh()
+        for r in self.rows:
+            if r.art is a:
+                r.grab_focus()
+        return False
+
+    def on_side_key(self, _ctrl, keyval, _code, state, a):
+        if not (state & Gdk.ModifierType.ALT_MASK):
+            return False
+        if keyval not in (Gdk.KEY_Up, Gdk.KEY_Down):
+            return False
+        items = self.lib.items
+        i = items.index(a)
+        j = i - 1 if keyval == Gdk.KEY_Up else i + 1
+        if 0 <= j < len(items):
+            self.lib.move(a, j)
+            GLib.idle_add(self.after_move, a)
+        return True
 
     def on_run(self, a):
         a["runs"] += 1
